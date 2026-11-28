@@ -211,6 +211,34 @@ struct PDFConversionCoreTests {
         #expect(doc.outlineRoot?.child(at: 1)?.label == "multi.tiff (3ページ)")
         #expect(doc.documentAttributes?[PDFDocumentAttribute.titleAttribute] as? String == "テスト題名")
         #expect(doc.documentAttributes?[PDFDocumentAttribute.authorAttribute] as? String == "作成者")
+        #expect(doc.documentAttributes?[PDFDocumentAttribute.producerAttribute] as? String == "Image to PDF \(AppConfig.version)")
+    }
+
+    @Test("Incremental patcher handles multi-level Pages tree (150 pages) with outlines")
+    func multiLevelPagesTreeWithOutlines() throws {
+        let dir = try makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let bigPDF = try createBlankPDF(in: dir, named: "many.pdf", pages: 150, widthPt: 210, heightPt: 297)
+        let img = try createImage(in: dir, named: "tail.png", width: 40, height: 40)
+        let output = dir.appendingPathComponent("tree.pdf")
+
+        let result = try PDFConversionEngine.convertToPDF(
+            inputURLs: [bigPDF, img],
+            outputURL: output,
+            options: ConversionOptions(
+                metadata: PDFMetadataOptions(title: "大容量テスト"),
+                outline: true
+            )
+        )
+        #expect(result.pageCount == 151)
+        let doc = try #require(PDFDocument(url: output))
+        #expect(doc.pageCount == 151)
+        #expect(doc.outlineRoot?.numberOfChildren == 2)
+        #expect(doc.outlineRoot?.child(at: 0)?.label == "many.pdf (150ページ)")
+        #expect(doc.outlineRoot?.child(at: 1)?.label == "tail.png")
+        let secondDestPage = try #require(doc.outlineRoot?.child(at: 1)?.destination?.page)
+        #expect(doc.index(for: secondDestPage) == 150)
     }
 
     @Test("EXIF orientation inspection and transparency flattening")

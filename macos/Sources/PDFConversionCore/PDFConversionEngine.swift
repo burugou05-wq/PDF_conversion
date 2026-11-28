@@ -44,6 +44,26 @@ public struct PageLayout: Equatable, Sendable {
     public let imageHeightPt: Double
 }
 
+private struct PreparedImagePage {
+    let image: CGImage
+    let layout: PageLayout
+    let offset: (x: Double, y: Double)
+}
+
+private enum PreparedInput {
+    case imagePages([PreparedImagePage])
+    case existingPDF(CGPDFDocument)
+    case skipped(SkippedFile)
+    case fatal(Error)
+}
+
+private final class BatchBuffer<T>: @unchecked Sendable {
+    var items: [T?]
+    init(count: Int) {
+        self.items = Array(repeating: nil, count: count)
+    }
+}
+
 public enum PDFConversionEngine {
     public static func pageGeometry(
         pixelWidth: Int,
@@ -128,73 +148,6 @@ public enum PDFConversionEngine {
         }
 
         let fm = FileManager.default
-        let tempWorkDir = fm.temporaryDirectory.appendingPathComponent("img2pdf-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: tempWorkDir, withIntermediateDirectories: true)
-        defer { try? fm.removeItem(at: tempWorkDir) }
-
-        var skipped: [SkippedFile] = []
-        let mergedDocument = PDFDocument()
-        var outlineEntries: [(title: String, pageIndex: Int)] = []
-
-        for (index, inputURL) in resolvedInputs.enumerated() {
-            if isCancelled() { throw ConversionError.cancelled }
-
-            do {
-                let singlePDF: PDFDocument
-                if inputURL.pathExtension.lowercased() == "pdf" {
-                    singlePDF = try loadExistingPDF(at: inputURL, isCancelled: isCancelled)
-                } else {
-                    let tempPDFURL = tempWorkDir.appendingPathComponent("item-\(index).pdf")
-                    try renderImageFileToPDF(
-                        sourceURL: inputURL,
-                        destinationURL: tempPDFURL,
-                        options: options,
-                        isCancelled: isCancelled
-                    )
-                    guard let loaded = PDFDocument(url: tempPDFURL) else {
-                        throw ConversionError.writeFailed("一時PDFを開けませんでした")
-                    }
-                    singlePDF = loaded
-                }
-
-                let startIndex = mergedDocument.pageCount
-                for pageIndex in 0..<singlePDF.pageCount {
-                    if isCancelled() { throw ConversionError.cancelled }
-                    if let page = singlePDF.page(at: pageIndex) {
-                        mergedDocument.insert(page, at: mergedDocument.pageCount)
-                    }
-                }
-                let addedCount = mergedDocument.pageCount - startIndex
-                if options.outline && addedCount > 0 {
-                    let title = addedCount == 1
-                        ? inputURL.lastPathComponent
-                        : "\(inputURL.lastPathComponent) (\(addedCount)ページ)"
-                    outlineEntries.append((title: title, pageIndex: startIndex))
-                }
-            } catch ConversionError.cancelled {
-                throw ConversionError.cancelled
-            } catch {
-                if isResourceError(error) {
-                    throw error
-                }
-                AppLogger.shared.warning("Skipped \(inputURL.path): \(error.localizedDescription)")
-                skipped.append(SkippedFile(url: inputURL, reason: error.localizedDescription))
-            }
-
-            let percent = Int((Double(index + 1) / Double(resolvedInputs.count) * 90.0).rounded())
-            onProgress(percent)
-        }
-
-        guard mergedDocument.pageCount > 0 else {
-            let details = skipped.prefix(5).map { "\($0.url.lastPathComponent): \($0.reason)" }.joined(separator: "\n")
-            throw ConversionError.noConvertiblePages(details)
-        }
-
-        if isCancelled() { throw ConversionError.cancelled }
-
-        applyOutlines(outlineEntries, to: mergedDocument)
-        applyMetadata(options.metadata, to: mergedDocument)
-
         let stagingURL = outputParent.appendingPathComponent(".img2pdf-\(UUID().uuidString).tmp")
         var stagingCleanNeeded = true
         defer {
@@ -203,9 +156,156 @@ public enum PDFConversionEngine {
             }
         }
 
-        guard mergedDocument.write(to: stagingURL) else {
-            throw ConversionError.writeFailed(resolvedOutput.lastPathComponent)
+        var defaultBox = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
+        guard let pdfContext = CGContext(stagingURL as CFURL, mediaBox: &defaultBox, nil) else {
+            throw ConversionError.writeFailed("PDFコンテキストを作成できません")
         }
+
+        var skipped: [SkippedFile] = []
+        var outlineEntries: [PDFOutlineTarget] = []
+        var totalPages = 0
+        var pdfClosed = false
+
+        // Single-pass streaming write with bounded 4-item parallel image decoding.
+        // Avoids buffering all PDFs in RAM and completely removes PDFDocument.write double-compression.
+        let batchSize = 4
+        var batchStart = 0
+        while batchStart < resolvedInputs.count {
+            if isCancelled() {
+                pdfContext.closePDF()
+                pdfClosed = true
+                throw ConversionError.cancelled
+            }
+
+            let batchEnd = min(batchStart + batchSize, resolvedInputs.count)
+            let batchCount = batchEnd - batchStart
+            let currentBatchStart = batchStart
+            let batchBuffer = BatchBuffer<PreparedInput>(count: batchCount)
+
+            DispatchQueue.concurrentPerform(iterations: batchCount) { offset in
+                if isCancelled() {
+                    batchBuffer.items[offset] = .fatal(ConversionError.cancelled)
+                    return
+                }
+                let inputURL = resolvedInputs[currentBatchStart + offset]
+                batchBuffer.items[offset] = autoreleasepool {
+                    prepareInput(at: inputURL, options: options, isCancelled: isCancelled)
+                }
+            }
+
+            for offset in 0..<batchCount {
+                if isCancelled() {
+                    pdfContext.closePDF()
+                    pdfClosed = true
+                    throw ConversionError.cancelled
+                }
+
+                let inputURL = resolvedInputs[currentBatchStart + offset]
+                let prepared = batchBuffer.items[offset]
+                batchBuffer.items[offset] = nil
+
+                switch prepared {
+                case let .fatal(error):
+                    pdfContext.closePDF()
+                    pdfClosed = true
+                    throw error
+                case let .skipped(item):
+                    skipped.append(item)
+                case let .imagePages(pages):
+                    let startPage = totalPages
+                    var firstPageHeight = 0.0
+                    for (pageIdx, page) in pages.enumerated() {
+                        if isCancelled() {
+                            pdfContext.closePDF()
+                            pdfClosed = true
+                            throw ConversionError.cancelled
+                        }
+                        if pageIdx == 0 { firstPageHeight = page.layout.pageHeightPt }
+                        var pageBox = CGRect(x: 0, y: 0, width: page.layout.pageWidthPt, height: page.layout.pageHeightPt)
+                        let boxData = Data(bytes: &pageBox, count: MemoryLayout<CGRect>.size) as CFData
+                        pdfContext.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
+                        pdfContext.saveGState()
+                        pdfContext.interpolationQuality = .high
+                        let drawRect = CGRect(
+                            x: page.offset.x,
+                            y: page.offset.y,
+                            width: page.layout.imageWidthPt,
+                            height: page.layout.imageHeightPt
+                        )
+                        pdfContext.draw(page.image, in: drawRect)
+                        pdfContext.restoreGState()
+                        pdfContext.endPDFPage()
+                        totalPages += 1
+                    }
+                    let added = totalPages - startPage
+                    if options.outline && added > 0 {
+                        let title = added == 1 ? inputURL.lastPathComponent : "\(inputURL.lastPathComponent) (\(added)ページ)"
+                        outlineEntries.append(PDFOutlineTarget(title: title, pageIndex: startPage, pageHeightPt: firstPageHeight))
+                    }
+                case let .existingPDF(cgDoc):
+                    let startPage = totalPages
+                    var firstPageHeight = 0.0
+                    let pageCount = cgDoc.numberOfPages
+                    for pageNum in 1...pageCount {
+                        if isCancelled() {
+                            pdfContext.closePDF()
+                            pdfClosed = true
+                            throw ConversionError.cancelled
+                        }
+                        guard let pdfPage = cgDoc.page(at: pageNum) else { continue }
+                        let rawBox = pdfPage.getBoxRect(.mediaBox)
+                        let rot = pdfPage.rotationAngle
+                        let swapAxes = (rot == 90 || rot == 270 || rot == -90 || rot == -270)
+                        var pageBox = CGRect(
+                            x: 0,
+                            y: 0,
+                            width: swapAxes ? rawBox.height : rawBox.width,
+                            height: swapAxes ? rawBox.width : rawBox.height
+                        )
+                        if pageNum == 1 { firstPageHeight = Double(pageBox.height) }
+                        let boxData = Data(bytes: &pageBox, count: MemoryLayout<CGRect>.size) as CFData
+                        pdfContext.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
+                        pdfContext.saveGState()
+                        let transform = pdfPage.getDrawingTransform(.mediaBox, rect: pageBox, rotate: 0, preserveAspectRatio: true)
+                        pdfContext.concatenate(transform)
+                        pdfContext.drawPDFPage(pdfPage)
+                        pdfContext.restoreGState()
+                        pdfContext.endPDFPage()
+                        totalPages += 1
+                    }
+                    let added = totalPages - startPage
+                    if options.outline && added > 0 {
+                        let title = added == 1 ? inputURL.lastPathComponent : "\(inputURL.lastPathComponent) (\(added)ページ)"
+                        outlineEntries.append(PDFOutlineTarget(title: title, pageIndex: startPage, pageHeightPt: firstPageHeight))
+                    }
+                case nil:
+                    break
+                }
+
+                let processedCount = batchStart + offset + 1
+                let percent = Int((Double(processedCount) / Double(resolvedInputs.count) * 98.0).rounded())
+                onProgress(percent)
+            }
+
+            batchStart = batchEnd
+        }
+
+        if !pdfClosed {
+            pdfContext.closePDF()
+        }
+
+        guard totalPages > 0 else {
+            let details = skipped.prefix(5).map { "\($0.url.lastPathComponent): \($0.reason)" }.joined(separator: "\n")
+            throw ConversionError.noConvertiblePages(details)
+        }
+
+        if isCancelled() { throw ConversionError.cancelled }
+
+        try PDFIncrementalPatcher.patch(
+            pdfURL: stagingURL,
+            metadata: options.metadata,
+            outlines: options.outline ? outlineEntries : []
+        )
 
         if isCancelled() { throw ConversionError.cancelled }
 
@@ -218,34 +318,56 @@ public enum PDFConversionEngine {
 
         return ConversionResult(
             outputURL: resolvedOutput,
-            pageCount: mergedDocument.pageCount,
+            pageCount: totalPages,
             skipped: skipped,
             outputSizeBytes: outputSize
         )
     }
 
-    private static func loadExistingPDF(at url: URL, isCancelled: @Sendable () -> Bool) throws -> PDFDocument {
+    private static func prepareInput(
+        at url: URL,
+        options: ConversionOptions,
+        isCancelled: @Sendable () -> Bool
+    ) -> PreparedInput {
+        do {
+            if url.pathExtension.lowercased() == "pdf" {
+                let doc = try loadExistingPDF(at: url, isCancelled: isCancelled)
+                return .existingPDF(doc)
+            }
+            let pages = try prepareImagePages(sourceURL: url, options: options, isCancelled: isCancelled)
+            return .imagePages(pages)
+        } catch ConversionError.cancelled {
+            return .fatal(ConversionError.cancelled)
+        } catch {
+            if isResourceError(error) {
+                return .fatal(error)
+            }
+            AppLogger.shared.warning("Skipped \(url.path): \(error.localizedDescription)")
+            return .skipped(SkippedFile(url: url, reason: error.localizedDescription))
+        }
+    }
+
+    private static func loadExistingPDF(at url: URL, isCancelled: @Sendable () -> Bool) throws -> CGPDFDocument {
         if isCancelled() { throw ConversionError.cancelled }
-        guard let doc = PDFDocument(url: url) else {
+        guard let doc = CGPDFDocument(url as CFURL) else {
             throw InspectionError.unreadablePDF
         }
-        if doc.isEncrypted || doc.isLocked {
-            if !doc.unlock(withPassword: "") {
+        if doc.isEncrypted {
+            if !doc.unlockWithPassword("") {
                 throw InspectionError.encryptedPDF
             }
         }
-        guard doc.pageCount > 0 else {
+        guard doc.numberOfPages > 0 else {
             throw InspectionError.emptyPDF
         }
         return doc
     }
 
-    private static func renderImageFileToPDF(
+    private static func prepareImagePages(
         sourceURL: URL,
-        destinationURL: URL,
         options: ConversionOptions,
         isCancelled: @Sendable () -> Bool
-    ) throws {
+    ) throws -> [PreparedImagePage] {
         let sourceOpts: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard let source = CGImageSourceCreateWithURL(sourceURL as CFURL, sourceOpts as CFDictionary) else {
             throw InspectionError.unreadableImage(sourceURL.lastPathComponent)
@@ -257,63 +379,40 @@ public enum PDFConversionEngine {
         let typeIdentifier = CGImageSourceGetType(source) as String?
         let frameCount = (typeIdentifier == "public.mpo-image") ? 1 : rawCount
 
-        var mediaBox = CGRect(x: 0, y: 0, width: 595.28, height: 841.89)
-        guard let pdfContext = CGContext(destinationURL as CFURL, mediaBox: &mediaBox, nil) else {
-            throw ConversionError.writeFailed("PDFコンテキストを作成できません")
-        }
+        var pages: [PreparedImagePage] = []
+        pages.reserveCapacity(frameCount)
 
         for frameIndex in 0..<frameCount {
             if isCancelled() { throw ConversionError.cancelled }
 
-            try autoreleasepool {
-                guard let properties = CGImageSourceCopyPropertiesAtIndex(source, frameIndex, nil) as? [CFString: Any],
-                      let rawImage = CGImageSourceCreateImageAtIndex(source, frameIndex, [kCGImageSourceShouldCache: false] as CFDictionary) else {
-                    throw InspectionError.unreadableImage(sourceURL.lastPathComponent)
-                }
-
-                let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
-                var dpi = ImageInspectionEngine.resolveDPI(
-                    properties: properties,
-                    typeIdentifier: typeIdentifier,
-                    defaultDpi: options.defaultDpi
-                )
-                if (5...8).contains(orientation) {
-                    dpi = DpiInfo(horizontal: dpi.vertical, vertical: dpi.horizontal, source: dpi.source, usedDefault: dpi.usedDefault)
-                }
-
-                let orientedImage = try applyOrientation(rawImage, orientation: orientation)
-                let layout = pageGeometry(
-                    pixelWidth: orientedImage.width,
-                    pixelHeight: orientedImage.height,
-                    dpi: (dpi.horizontal, dpi.vertical),
-                    options: options
-                )
-                let offset = imageOffset(layout: layout, options: options)
-
-                let preparedImage = try prepareImageForPDF(
-                    orientedImage,
-                    layout: layout,
-                    options: options
-                )
-
-                var pageBox = CGRect(x: 0, y: 0, width: layout.pageWidthPt, height: layout.pageHeightPt)
-                let boxData = Data(bytes: &pageBox, count: MemoryLayout<CGRect>.size) as CFData
-                pdfContext.beginPDFPage([kCGPDFContextMediaBox: boxData] as CFDictionary)
-                pdfContext.saveGState()
-                pdfContext.interpolationQuality = .high
-                let drawRect = CGRect(
-                    x: offset.x,
-                    y: offset.y,
-                    width: layout.imageWidthPt,
-                    height: layout.imageHeightPt
-                )
-                pdfContext.draw(preparedImage, in: drawRect)
-                pdfContext.restoreGState()
-                pdfContext.endPDFPage()
+            guard let properties = CGImageSourceCopyPropertiesAtIndex(source, frameIndex, nil) as? [CFString: Any],
+                  let rawImage = CGImageSourceCreateImageAtIndex(source, frameIndex, [kCGImageSourceShouldCache: false] as CFDictionary) else {
+                throw InspectionError.unreadableImage(sourceURL.lastPathComponent)
             }
+
+            let orientation = (properties[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+            var dpi = ImageInspectionEngine.resolveDPI(
+                properties: properties,
+                typeIdentifier: typeIdentifier,
+                defaultDpi: options.defaultDpi
+            )
+            if (5...8).contains(orientation) {
+                dpi = DpiInfo(horizontal: dpi.vertical, vertical: dpi.horizontal, source: dpi.source, usedDefault: dpi.usedDefault)
+            }
+
+            let orientedImage = try applyOrientation(rawImage, orientation: orientation)
+            let layout = pageGeometry(
+                pixelWidth: orientedImage.width,
+                pixelHeight: orientedImage.height,
+                dpi: (dpi.horizontal, dpi.vertical),
+                options: options
+            )
+            let offset = imageOffset(layout: layout, options: options)
+            let preparedImage = try prepareImageForPDF(orientedImage, layout: layout, options: options)
+            pages.append(PreparedImagePage(image: preparedImage, layout: layout, offset: offset))
         }
 
-        pdfContext.closePDF()
+        return pages
     }
 
     private static func prepareImageForPDF(
@@ -326,7 +425,6 @@ public enum PDFConversionEngine {
 
         var working = image
 
-        // Flatten transparency or convert CMYK/unsupported color models cleanly to sRGB/RGB.
         if hasAlpha || isCMYK || working.colorSpace == nil {
             working = try flattenOrConvertToRGB(working, background: options.background)
         }
@@ -478,39 +576,6 @@ public enum PDFConversionEngine {
             return cs
         }
         return CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
-    }
-
-    private static func applyOutlines(_ entries: [(title: String, pageIndex: Int)], to document: PDFDocument) {
-        guard !entries.isEmpty else { return }
-        let root = PDFOutline()
-        for entry in entries {
-            guard let page = document.page(at: entry.pageIndex) else { continue }
-            let item = PDFOutline()
-            item.label = entry.title
-            let topY = page.bounds(for: .mediaBox).height
-            item.destination = PDFDestination(page: page, at: CGPoint(x: 0, y: topY))
-            root.insertChild(item, at: root.numberOfChildren)
-        }
-        document.outlineRoot = root
-    }
-
-    private static func applyMetadata(_ metadata: PDFMetadataOptions, to document: PDFDocument) {
-        var attrs = document.documentAttributes ?? [:]
-        attrs[PDFDocumentAttribute.producerAttribute] = "Image to PDF \(AppConfig.version)"
-        let title = metadata.title.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !title.isEmpty { attrs[PDFDocumentAttribute.titleAttribute] = title }
-        let author = metadata.author.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !author.isEmpty { attrs[PDFDocumentAttribute.authorAttribute] = author }
-        let subject = metadata.subject.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !subject.isEmpty { attrs[PDFDocumentAttribute.subjectAttribute] = subject }
-        let keywords = metadata.keywords
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        if !keywords.isEmpty {
-            attrs[PDFDocumentAttribute.keywordsAttribute] = keywords
-        }
-        document.documentAttributes = attrs
     }
 
     private static func publishStagingFile(stagingURL: URL, destinationURL: URL, overwrite: Bool) throws {

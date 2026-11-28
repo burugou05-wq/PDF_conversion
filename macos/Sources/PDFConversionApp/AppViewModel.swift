@@ -576,6 +576,7 @@ final class AppViewModel {
     }
 
     func saveNewPreset(name rawName: String, overwriteConfirmed: Bool = false) {
+        NSApp.keyWindow?.makeFirstResponder(nil)
         let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
         if let validationError = validateInputsForPreset() {
             presetStatusText = validationError
@@ -598,6 +599,7 @@ final class AppViewModel {
     }
 
     func overwriteSelectedPreset() {
+        NSApp.keyWindow?.makeFirstResponder(nil)
         guard let preset = selectedPreset, !preset.isBuiltIn else { return }
         if let validationError = validateInputsForPreset() {
             presetStatusText = validationError
@@ -638,6 +640,7 @@ final class AppViewModel {
     // MARK: - Conversion
 
     func startConversion(overwrite: Bool = false) {
+        NSApp.keyWindow?.makeFirstResponder(nil)
         guard !isConverting else { return }
         guard !collection.items.isEmpty else {
             presentError(title: "ファイルがありません", message: "先に画像やPDFを追加してください。")

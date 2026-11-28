@@ -112,13 +112,18 @@ struct ContentView: View {
                 Button {
                     viewModel.showUpdateSheet = true
                 } label: {
-                    ZStack(alignment: .topTrailing) {
-                        Image(systemName: "info.circle")
-                        if viewModel.updateCheck?.release != nil {
-                            Circle()
-                                .fill(Color.accentColor)
-                                .frame(width: 7, height: 7)
-                                .offset(x: 2, y: -2)
+                    HStack(spacing: 4) {
+                        Text("v\(AppConfig.version)")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                        ZStack(alignment: .topTrailing) {
+                            Image(systemName: "info.circle")
+                            if viewModel.updateCheck?.release != nil {
+                                Circle()
+                                    .fill(Color.accentColor)
+                                    .frame(width: 7, height: 7)
+                                    .offset(x: 2, y: -2)
+                            }
                         }
                     }
                 }
@@ -449,6 +454,7 @@ private struct ListCanvasView: View {
                 viewModel.selectedIDs = ids
                 viewModel.removeSelected()
             }
+            .moveDisabled(viewModel.isFiltered || viewModel.isConverting)
         }
         .listStyle(.inset(alternatesRowBackgrounds: true))
         .safeAreaInset(edge: .bottom) {
@@ -506,6 +512,8 @@ private struct GridCanvasView: View {
             .padding(18)
             .padding(.bottom, viewModel.selectedIDs.isEmpty ? 96 : 142)
         }
+        .focusable()
+        .focusEffectDisabled()
         .onDeleteCommand {
             viewModel.removeSelected()
         }

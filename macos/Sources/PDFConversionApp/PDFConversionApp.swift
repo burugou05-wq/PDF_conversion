@@ -4,6 +4,7 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var onOpenFiles: (([URL]) -> Void)?
+    var onWillTerminate: (() -> Void)?
     private var pendingURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -24,6 +25,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        onWillTerminate?()
+    }
+
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
         true
     }
@@ -41,6 +46,9 @@ struct PDFConversionMacApp: App {
                 .onAppear {
                     appDelegate.onOpenFiles = { urls in
                         viewModel.addURLs(urls)
+                    }
+                    appDelegate.onWillTerminate = {
+                        viewModel.saveSettings()
                     }
                 }
         }
@@ -95,7 +103,7 @@ struct PDFConversionMacApp: App {
                 Button("選択を一覧から外す") {
                     viewModel.removeSelected()
                 }
-                .keyboardShortcut(.delete, modifiers: [])
+                .keyboardShortcut(.delete, modifiers: [.command])
                 .disabled(viewModel.isConverting || viewModel.selectedIDs.isEmpty)
             }
             CommandGroup(after: .toolbar) {
