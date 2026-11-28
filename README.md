@@ -6,7 +6,11 @@ Windows 11向けのネイティブ画面（WinUI 3）で、画像を並べてPDF
 
 ## インストーラーのダウンロード（一般ユーザー向け）
 
+### Windows 版
 [最新のGitHub Release](https://github.com/burugou05-wq/PDF_conversion/releases/latest) の「Assets」から、`ImageToPDF-Setup-v<version>-Windows-x64.exe` をダウンロードして実行してください。ZIPの展開や、Pythonのインストール、管理者権限は不要です。
+
+### macOS 版（Intel Mac / macOS 26 Tahoe 向け）
+[最新のGitHub Release](https://github.com/burugou05-wq/PDF_conversion/releases/latest) の「Assets」から、`ImageToPDF-v<version>-macOS-x86_64.dmg` をダウンロードして開き、`画像PDF変換ツール.app` を Applications へドラッグしてください。Python 環境は不要なネイティブ SwiftUI（Liquid Glass）アプリです。詳細は [`macos/README.md`](macos/README.md) を参照してください。
 
 - ユーザー領域（既定では `%LOCALAPPDATA%\Programs\ImageToPDF\ImageToPDF.exe`）にインストールされ、スタートメニューにショートカットを作成します。インストール画面の**「デスクトップ上にアイコンを作成する」チェックボックス**でデスクトップショートカットの有無を選べます。
 - 初回起動時、アプリ内の変換エンジンを `%LOCALAPPDATA%\ImageToPDF\worker` に展開します。
@@ -159,9 +163,12 @@ GitHub Actions（`ci.yml`）は、テスト成功後に上記のWinUI版をビ�
 
 **既存 Release の Assets は変更できません。** 同名タグの Release が存在する場合 `publish-release` は失敗し、`--clobber` による上書きは行いません。また `workflow_dispatch` からの手動実行では公開ジョブ自体が動きません（テストとビルドのみ）。署名鍵・Immutable Releases・タグ保護の設定は [RELEASING.md](RELEASING.md) を参照してください。
 
-## WinUI 3版の開発
+## WinUI 3版・macOS版の開発
 
-画面は `winui/ImageToPDF.WinUI/` にあります。開発手順と構成は [`winui/README.md`](winui/README.md) を参照してください。
+- Windows 向け WinUI 3 画面は `winui/ImageToPDF.WinUI/` にあります。開発手順と構成は [`winui/README.md`](winui/README.md) を参照してください。
+- macOS 26 Tahoe 向け SwiftUI（Liquid Glass）版は `macos/` にあります。ビルド・テスト手順と構成は [`macos/README.md`](macos/README.md) を参照してください。
+
+両プラットフォームのアップデート確認機能は、Windows 版は `ImageToPDF-Setup-*.exe` のみ（かつ署名・PE ヘッダ検証）、macOS 版は `ImageToPDF-*-macOS-*.dmg` のみを対象としており、異なる OS 向けの配布物を誤って取得・適用することはありません。
 
 ## CLI
 
